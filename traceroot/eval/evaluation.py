@@ -27,6 +27,9 @@ class Evaluation:
     every run reports to the platform, which needs credentials and a synced dataset
     (pulled/pushed, or an explicit ``dataset_id``); pass ``report_to=`` to supply an explicit
     transport, or ``local=True`` to run in full and report nowhere.
+    ``trials=5`` runs every case 5 times and reports which cases don't always come out the same.
+    Every trial counts, and each gets its own ``timeout``. It needs ``local=True``, because the
+    platform stores one result per case.
     ``timeout`` bounds each case; ``metadata`` is attached to the run record.
     ``evaluation_key`` is the stable identity runs are grouped by, separate from the display
     ``name`` (the same split as a scorer's ``key``): set it to keep one history across a rename,
@@ -46,6 +49,7 @@ class Evaluation:
         metadata: dict[str, Any] | None = None,
         max_concurrency: int = 10,
         timeout: float | None = None,
+        trials: int = 1,
         retry: Any = None,
         select: Callable[[EvalCase], bool] | None = None,
         report_to: EvalTransport | None = None,
@@ -72,6 +76,7 @@ class Evaluation:
         self.metadata = metadata
         self.max_concurrency = max_concurrency
         self.timeout = timeout
+        self.trials = trials
         self.retry = retry
         self.select = select
         self.report_to = report_to
@@ -96,6 +101,7 @@ class Evaluation:
             evaluation_key=self.evaluation_key,
             select=self.select,
             timeout=self.timeout,
+            trials=self.trials,
             metadata=self.metadata,
             progress=self.progress,
         )
@@ -128,6 +134,7 @@ def evaluate(
     select: Callable[[EvalCase], bool] | None = None,
     metadata: dict[str, Any] | None = None,
     timeout: float | None = None,
+    trials: int = 1,
     progress: bool | None = None,
     retry: Any = None,
 ) -> EvalRunResult:
@@ -137,6 +144,7 @@ def evaluate(
     the platform requires a synced dataset, so an inline list must be run with ``local=True``.
     ``local=True`` is the shortcut for ``transport=FakeTransport()``: the run executes in full and
     returns a complete result, but reports nowhere -- no credentials, no dataset publish, no run record.
+    ``trials=5`` (with ``local=True``) runs every case 5 times to show which ones are unreliable.
     """
     return Evaluation(
         name=name,
@@ -153,6 +161,7 @@ def evaluate(
         select=select,
         metadata=metadata,
         timeout=timeout,
+        trials=trials,
         progress=progress,
         retry=retry,  # honor the documented NotImplementedError guard instead of a raw TypeError
     ).run()
@@ -175,6 +184,7 @@ async def evaluate_async(
     select: Callable[[EvalCase], bool] | None = None,
     metadata: dict[str, Any] | None = None,
     timeout: float | None = None,
+    trials: int = 1,
     progress: bool | None = None,
     retry: Any = None,
 ) -> EvalRunResult:
@@ -194,6 +204,7 @@ async def evaluate_async(
         select=select,
         metadata=metadata,
         timeout=timeout,
+        trials=trials,
         progress=progress,
         retry=retry,  # honor the documented NotImplementedError guard instead of a raw TypeError
     ).run_async()

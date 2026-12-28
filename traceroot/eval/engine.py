@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
+import copy
 import dataclasses
 import inspect
 import threading
@@ -867,6 +868,46 @@ def _validate_config(name, task, scorers, max_concurrency) -> None:
         raise ValueError("'max_concurrency' must be >= 1")
 
 
+def _validate_trials(trials: Any, local: bool, hooks: tuple[Any, ...]) -> None:
+    """Refuse a ``trials`` this run can't honor, before it runs, publishes or sends anything."""
+    if isinstance(trials, bool) or not isinstance(trials, int):
+        raise TypeError(f"'trials' must be a whole number such as 5, got {trials!r}")
+    if trials < 1:
+        raise ValueError(f"'trials' must be 1 or more, got {trials}")
+    if trials == 1:
+        return
+    if not local:
+        raise ValueError(
+            f"trials={trials} needs local=True: TraceRoot stores one result per case, so uploaded "
+            "trials would overwrite each other. Add local=True, or remove trials= to report a "
+            "normal run."
+        )
+    # Only the CLI runner sets these hooks. It writes one result per case from the case's own
+    # scores, which a case with trials leaves empty.
+    if any(hook is not None for hook in hooks):
+        raise ValueError(
+            f"trials={trials} isn't supported by the traceroot CLI yet, which saves one result per "
+            "case. Call evaluate() or Evaluation.run() from a Python script instead, or remove "
+            "trials=."
+        )
+
+
+def _group_trials(attempts: list[EvalItemResult], capture_usage: bool) -> EvalItemResult:
+    """One case's result, holding every attempt at it and favoring none."""
+    return EvalItemResult(
+        case_id=attempts[0].case_id,
+        input=attempts[0].input,
+        output=None,
+        expected=attempts[0].expected,
+        scores=[],
+        scorer_errors={},
+        error=None,
+        trace_id=None,
+        usage=_usage.sum_usage(it.usage for it in attempts) if capture_usage else None,
+        trials=attempts,
+    )
+
+
 def _to_snapshot(
     data: Dataset | DatasetSnapshot | Sequence[EvalCase | dict],
     cases: list[EvalCase],
@@ -926,6 +967,7 @@ async def _run_async_inner(
     evaluation_key: str | None = None,
     select: Callable[[EvalCase], bool] | None = None,
     timeout: float | None = None,
+    trials: int = 1,
     metadata: dict[str, Any] | None = None,
     progress: bool | None = None,
     on_case_start: Callable[[EvalCase], None] | None = None,
@@ -937,6 +979,7 @@ async def _run_async_inner(
     """Core async runner body. Public entry is ``evaluate``/``Evaluation`` (evaluation.py).
 
     ``timeout`` bounds each task (seconds; a timeout is an isolated per-case error).
+    ``trials`` runs each case that many times, each with its own ``timeout`` (local runs only).
     ``local`` runs fully but reports nowhere (see the transport block below).
     ``on_case_start``/``on_case_complete`` are internal hooks the runner uses to
     stream per-case events; ``on_case_complete(item, duration_ms)``.
@@ -951,11 +994,21 @@ async def _run_async_inner(
     if local and transport is not None:
         raise ValueError(_LOCAL_AND_TRANSPORT)
     _validate_config(name, task, scorers, max_concurrency)
+    _validate_trials(
+        trials,
+        local,
+        (on_case_start, on_case_complete, on_run_start, on_run_finish, on_run_result),
+    )
     cases = _normalize_data(data)
     if select is not None:
         cases = [c for c in cases if select(c)]
     if not cases:
         raise ValueError("evaluate() requires at least one case to run")
+
+    attempts = cases
+    if trials > 1:
+        # A copy each, so a task that changes its input can't affect the next trial.
+        attempts = [copy.deepcopy(c) for c in cases for _ in range(trials)]
 
     snapshot = _to_snapshot(data, cases)
 
@@ -1122,7 +1175,8 @@ async def _run_async_inner(
     if should_show_progress(progress):
         from traceroot.eval.progress import ConsoleProgress
 
-        reporter = ConsoleProgress(len(cases), name)
+        label = name if trials == 1 else f"{name} ({len(cases)} cases x {trials} trials)"
+        reporter = ConsoleProgress(len(attempts), label)
         reporter.start()
 
         def case_complete_hook(item, duration_ms, _next=on_case_complete):
@@ -1174,13 +1228,18 @@ async def _run_async_inner(
                 cancelled_at=cancelled_at,
             )
         )
-        for c in (cases if interrupted is None else ())
+        for c in (attempts if interrupted is None else ())
     ]
     try:
         if interrupted is not None:
             raise interrupted  # cancelled while registering: closed as incomplete below
         item_results = await asyncio.gather(*case_tasks)
         results_list = list(item_results)
+        if trials > 1:
+            results_list = [
+                _group_trials(results_list[i : i + trials], capture_usage)
+                for i in range(0, len(results_list), trials)
+            ]
         summary = aggregate_scores(results_list)
     except BaseException as exc:  # remembered, then re-raised untouched
         body_error = exc

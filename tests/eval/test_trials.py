@@ -3,11 +3,28 @@
 Trials are not retries: every attempt is kept and counted, and none is picked as "the" result.
 """
 
+import asyncio
 import json
+import urllib.request
 
 import pytest
 
-from traceroot.eval import EvalItemResult, EvalRunResult, Score, UploadState, aggregate_scores
+import traceroot.eval.engine as engine
+import traceroot.eval.platform as platform
+import traceroot.eval.usage as _usage
+from traceroot.eval import (
+    Dataset,
+    EvalItemResult,
+    EvalRunResult,
+    Evaluation,
+    FakeTransport,
+    Score,
+    UploadState,
+    aggregate_scores,
+    evaluate,
+    evaluate_async,
+)
+from traceroot.eval.runner import Emitter, run_suite
 
 
 def _attempt(value=None, *, case_id="c0", error=None, scorer_errors=None, name="correct"):
@@ -184,3 +201,253 @@ class TestSaveLoadUpload:
             run = EvalRunResult.load(str(self._saved(tmp_path, run)))
         with pytest.raises(ValueError, match=r"2 trials per case.*can't be uploaded"):
             run.upload(Untouchable())
+
+
+def _scripted(*verdicts):
+    """A task that is right or wrong in the given order (an exception instance is raised)."""
+    remaining = iter(verdicts)
+
+    def task(x):
+        verdict = next(remaining)
+        if isinstance(verdict, Exception):
+            raise verdict
+        return "right" if verdict else "wrong"
+
+    return task
+
+
+def correct(ctx):
+    return ctx.output == "right"
+
+
+def _evaluate(task, *, cases=1, scorers=(correct,), **options):
+    options = {"local": True, "progress": False, "max_concurrency": 1, **options}
+    data = [{"id": f"c{i}", "input": i} for i in range(cases)]
+    return evaluate(name="t", dataset=data, task=task, scorers=list(scorers), **options)
+
+
+class TestRunningTrials:
+    def test_every_trial_runs_the_task_and_the_scorers_again(self):
+        calls = {"task": 0, "scorer": 0}
+
+        def task(x):
+            calls["task"] += 1
+            return calls["task"]
+
+        def counting(ctx):
+            calls["scorer"] += 1
+            return True
+
+        run = _evaluate(task, cases=2, scorers=[counting], trials=3)
+        assert calls == {"task": 6, "scorer": 6}
+        assert [it.case_id for it in run.item_results] == ["c0", "c1"]
+        assert [[t.output for t in it.trials] for it in run.item_results] == [[1, 2, 3], [4, 5, 6]]
+
+    def test_a_task_that_changes_its_input_does_not_affect_the_next_trial(self):
+        data = [{"input": {"messages": ["hi"]}}]
+
+        def agent(x):
+            x["messages"].append("reply")
+            return len(x["messages"])
+
+        run = evaluate(name="t", dataset=data, task=agent, scorers=[correct], local=True, trials=3)
+        assert [t.output for t in run.item_results[0].trials] == [2, 2, 2]
+        assert data == [{"input": {"messages": ["hi"]}}]
+
+    def test_no_attempt_stands_for_the_case(self):
+        [item] = _evaluate(_scripted(False, True), trials=2).item_results
+        assert (item.output, item.scores, item.error) == (None, [], None)
+        assert [t.scores[0].value for t in item.trials] == [False, True]
+
+    def test_the_dataset_still_counts_cases(self):
+        run = _evaluate(_scripted(*[True] * 6), cases=2, trials=3)
+        assert run.case_count == run.dataset.case_count == 2
+        assert run.score_summary["correct"].count == 6
+
+    def test_one_trial_is_the_same_as_not_asking(self):
+        def shape(run):
+            d = run.to_dict()
+            for key in ("local_run_id", "metadata"):
+                d.pop(key)
+            for item in d["item_results"]:
+                item.pop("duration_ms")
+            return d, run.summary()
+
+        asked = _evaluate(_scripted(True, False), cases=2, trials=1)
+        plain = _evaluate(_scripted(True, False), cases=2)
+        assert shape(asked) == shape(plain)
+        assert asked.item_results[0].trials is None
+
+    def test_an_error_stays_in_its_own_attempt(self):
+        run = _evaluate(_scripted(True, ValueError("boom"), False), trials=3)
+        [item] = run.item_results
+        assert [t.error for t in item.trials] == [None, "ValueError: boom", None]
+        [tally] = run.trial_tallies(item)
+        assert (tally.passed, tally.judged, tally.errors) == (1, 2, 1)
+
+    async def test_async(self):
+        async def task(x):
+            await asyncio.sleep(0)
+            return "right"
+
+        run = await evaluate_async(
+            name="t", dataset=[{"input": 1}], task=task, scorers=[correct], local=True, trials=4
+        )
+        assert len(run.item_results[0].trials) == 4
+
+    def test_the_reusable_evaluation_takes_trials_too(self):
+        evaluation = Evaluation(
+            name="t",
+            dataset=[{"input": 1}],
+            task=lambda x: "right",
+            scorers=[correct],
+            local=True,
+            trials=2,
+        )
+        assert evaluation.run().trials == 2
+        assert evaluation.run(trials=3).trials == 3
+
+    async def test_max_concurrency_covers_all_trials_together(self):
+        state = {"now": 0, "peak": 0}
+
+        async def task(x):
+            state["now"] += 1
+            state["peak"] = max(state["peak"], state["now"])
+            await asyncio.sleep(0.01)
+            state["now"] -= 1
+
+        await evaluate_async(
+            name="t",
+            dataset=[{"input": i} for i in range(3)],
+            task=task,
+            scorers=[correct],
+            local=True,
+            max_concurrency=4,
+            trials=5,
+        )
+        assert state["peak"] == 4
+
+    async def test_timeout_applies_to_each_trial(self):
+        delays = iter([0, 0, 5, 0])
+
+        async def task(x):
+            await asyncio.sleep(next(delays))
+            return "right"
+
+        # Four trials in a row, each well inside the limit except the third.
+        run = await evaluate_async(
+            name="t",
+            dataset=[{"input": 1}],
+            task=task,
+            scorers=[correct],
+            local=True,
+            max_concurrency=1,
+            timeout=0.2,
+            trials=4,
+        )
+        errors = [t.error for t in run.item_results[0].trials]
+        assert errors == [None, None, "TimeoutError: case exceeded 0.2s", None]
+
+    async def test_cancelling_stops_the_trials_not_yet_run(self):
+        started = []
+
+        async def task(x):
+            started.append(x)
+            await asyncio.sleep(30)
+
+        running = asyncio.ensure_future(
+            evaluate_async(
+                name="t",
+                dataset=[{"input": 1}],
+                task=task,
+                scorers=[correct],
+                local=True,
+                max_concurrency=2,
+                trials=10,
+            )
+        )
+        while len(started) < 2:
+            await asyncio.sleep(0.01)
+        running.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await running
+        assert len(started) == 2
+
+    def test_usage_is_summed_over_the_trials(self, monkeypatch):
+        bucket = {**_usage.empty_bucket(), "llm_calls": 1}
+        monkeypatch.setattr(_usage, "start_capture", lambda local: True)
+        monkeypatch.setattr(
+            _usage.CaseUsage, "take", lambda self: {"task": bucket, "scorers": bucket}
+        )
+        run = _evaluate(_scripted(*[True] * 6), cases=2, trials=3)
+        assert [it.usage["task"]["llm_calls"] for it in run.item_results] == [3, 3]
+        assert run.usage["task"]["llm_calls"] == 6
+
+    def test_the_progress_bar_counts_trials(self, capsys):
+        _evaluate(_scripted(*[True] * 6), cases=2, trials=3, progress=True)
+        err = capsys.readouterr().err
+        assert "2 cases x 3 trials" in err
+        assert "6/6" in err
+
+
+class TestRefusals:
+    """Refused before a task runs, a dataset is published or anything is sent."""
+
+    @pytest.fixture(autouse=True)
+    def _nothing_leaves(self, monkeypatch):
+        def boom(*_a, **_k):
+            raise AssertionError("a refused run must not reach the platform")
+
+        monkeypatch.setattr(urllib.request, "urlopen", boom)
+        monkeypatch.setattr(engine, "_auto_transport", boom)
+        monkeypatch.setattr(engine, "_auto_publish", boom)
+        monkeypatch.setattr(platform, "_resolve_credentials", lambda a, b: ("k", "https://h"))
+
+    def _never(self, x):
+        raise AssertionError("a refused run must not run the task")
+
+    @pytest.mark.parametrize("trials", [True, False, 2.0, "5", None])
+    def test_trials_must_be_an_integer(self, trials):
+        with pytest.raises(TypeError, match="'trials' must be a whole number"):
+            _evaluate(self._never, trials=trials)
+
+    @pytest.mark.parametrize("trials", [0, -1])
+    def test_trials_must_be_at_least_one(self, trials):
+        with pytest.raises(ValueError, match="'trials' must be 1 or more"):
+            _evaluate(self._never, trials=trials)
+
+    def test_a_reported_run_is_refused_before_it_publishes(self):
+        dataset = Dataset("d")
+        dataset.add(input=1)
+        with pytest.raises(ValueError, match="trials=5 needs local=True"):
+            evaluate(name="t", dataset=dataset, task=self._never, scorers=[correct], trials=5)
+        assert dataset.dataset_version_id is None
+
+    def test_an_explicit_transport_is_refused_untouched(self):
+        transport = FakeTransport()
+        with pytest.raises(ValueError, match="trials=2 needs local=True"):
+            _evaluate(self._never, trials=2, local=False, transport=transport)
+        assert transport.calls == []
+
+    async def test_the_async_form_refuses_too(self):
+        with pytest.raises(ValueError, match="trials=2 needs local=True"):
+            await evaluate_async(
+                name="t", dataset=[{"input": 1}], task=self._never, scorers=[correct], trials=2
+            )
+
+    def test_the_cli_runner_fails_clearly_and_writes_no_file(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("TRACEROOT_ENABLED", "false")  # the runner sets it; undo that after
+        # The runner writes one result per case, so it would save files with the scores missing.
+        module = tmp_path / "flaky_eval.py"
+        module.write_text(
+            "from traceroot.eval import Evaluation\n"
+            "def task(x): raise SystemExit('the task ran')\n"
+            "def correct(ctx): return True\n"
+            "e = Evaluation(name='t', dataset=[{'input': 1}], task=task, scorers=[correct],"
+            " local=True, trials=5)\n"
+        )
+        lines = []
+        out_dir = tmp_path / "runs"
+        with pytest.raises(ValueError, match="trials=5 isn't supported by the traceroot CLI"):
+            run_suite([str(module)], {"out_dir": str(out_dir)}, Emitter(lines.append))
+        assert not out_dir.exists()
