@@ -166,6 +166,20 @@ class TestTallies:
         )
         assert (tally.name, tally.passed, tally.judged, tally.errors) == ("quality", 1, 1, 1)
 
+    def test_a_scorer_that_always_errors_is_named_by_the_metric_it_emits_elsewhere(self):
+        [tally] = self._tally(
+            _attempt(scorer_errors={"grade": "E: x"}),
+            _attempt(scorer_errors={"grade": "E: x"}),
+            emitted_metrics={"grade": ["quality"]},
+        )
+        assert (tally.name, tally.errors, tally.status) == ("quality", 2, "errored")
+
+    def test_an_attempt_passes_only_if_every_verdict_on_the_metric_does(self):
+        attempt = _attempt()
+        attempt.scores = [Score("correct", True), Score("correct", False)]
+        [tally] = self._tally(attempt, _attempt(True))
+        assert (tally.passed, tally.judged) == (1, 2)
+
     def test_a_run_without_trials_has_no_tallies(self):
         run = _run(_attempt(True))
         assert run.trial_tallies(run.item_results[0]) == []
@@ -553,6 +567,13 @@ class TestSummary:
         lines = run.summary().splitlines()
         assert max(_display_width(line) for line in lines) <= 80
         assert any("…" in line for line in lines)
+
+    def test_a_long_scorer_name_leaves_room_for_the_case(self):
+        attempts = [_attempt(), _attempt()]
+        for attempt, verdict in zip(attempts, (True, False)):
+            attempt.scores = [Score("s" * 100, verdict), Score("polite", True)]
+        text = _run(_case("refund-late-return", attempts)).summary()
+        assert "  refund-late-return  sss" in text
 
     def test_the_summary_has_no_colour_codes_even_from_a_case_name(self):
         run = _cases({"\x1b[31mred": (True, False)})
