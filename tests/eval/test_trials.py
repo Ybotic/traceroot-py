@@ -496,7 +496,7 @@ class TestSummary:
             "  rarely     passed 1 of 3\n"
             "  sometimes  passed 2 of 3\n"
             "\n"
-            "Stable (same result every time)\n"
+            "Stable (same result in all 3 trials)\n"
             "  1 passed every time\n"
             "  1 failed every time:\n"
             "    always-wrong\n"

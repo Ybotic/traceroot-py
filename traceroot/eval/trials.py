@@ -134,7 +134,7 @@ def summarize_trials(run: EvalRunResult) -> str:
         for item, tallies in groups["stable"]:
             if names := [t.name for t in tallies if t.judged and not t.passed]:
                 failed.append((item.case_id, ", ".join(names) if several else "", "", ""))
-        lines += ["", "Stable (same result every time)"]
+        lines += ["", f"Stable (same result in all {run.trials} trials)"]
         if passed := len(groups["stable"]) - len(failed):
             lines.append(f"  {passed} passed every time")
         if failed:
