@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 from typing import Any, Literal
 
+from traceroot.eval.trials import TrialTally, tally_trials
 from traceroot.eval.types import Score
 from traceroot.utils import serialize_value
 
@@ -44,9 +45,13 @@ class EvalItemResult:
     # The case's LLM usage, {"task": bucket, "scorers": bucket}, read from the LLM spans its task
     # and scorers created. None when usage was not captured (see traceroot.eval.usage).
     usage: dict[str, Any] | None = None
+    # Every attempt at the case, in a run with trials > 1. ``output``, ``scores``, ``error`` and
+    # ``duration_ms`` above are then empty: they belong to one attempt, and none is picked to stand
+    # for the case. ``usage`` is the sum over the attempts.
+    trials: list[EvalItemResult] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        d = {
             "case_id": self.case_id,
             "input": self.input,
             "output": self.output,
@@ -58,6 +63,9 @@ class EvalItemResult:
             "duration_ms": self.duration_ms,
             "usage": self.usage,
         }
+        if self.trials:
+            d["trials"] = [trial.to_dict() for trial in self.trials]
+        return d
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> EvalItemResult:
@@ -75,6 +83,7 @@ class EvalItemResult:
             trace_id=d.get("trace_id"),
             duration_ms=d.get("duration_ms"),
             usage=d.get("usage"),
+            trials=[cls.from_dict(trial) for trial in d.get("trials") or []] or None,
         )
 
 
@@ -149,21 +158,26 @@ class RunDatasetRef:
         }
 
 
+def _attempts(item_results: list[EvalItemResult]) -> list[EvalItemResult]:
+    """Every execution behind these results: a case's trials, or the case itself without any."""
+    return [attempt for item in item_results for attempt in item.trials or [item]]
+
+
 def case_status(item: EvalItemResult) -> str:
     """Derive ``errored`` | ``not_scored`` for one item.
 
-    A case with a task error OR a scorer error is ``errored``. Otherwise it is
-    ``not_scored``: the SDK records every emitted score with its own per-score
+    A case with a task error OR a scorer error, in any of its trials, is ``errored``.
+    Otherwise it is ``not_scored``: the SDK records every emitted score with its own per-score
     ``passed`` verdict (see the transport) and invents no case-level headline
     pass/fail.
     """
-    if item.error is not None or item.scorer_errors:
+    if any(it.error is not None or it.scorer_errors for it in _attempts([item])):
         return "errored"
     return "not_scored"
 
 
 def aggregate_scores(item_results: list[EvalItemResult]) -> dict[str, ScoreSummary]:
-    """Aggregate every produced score by name.
+    """Aggregate every produced score by name, over every trial of every case.
 
     Numeric and boolean values contribute to ``mean``; categorical (str) values
     contribute to ``count`` only. ``mean`` is ``None`` when a name has no numeric
@@ -174,7 +188,7 @@ def aggregate_scores(item_results: list[EvalItemResult]) -> dict[str, ScoreSumma
     total_counts: dict[str, int] = {}
     order: list[str] = []
 
-    for item in item_results:
+    for item in _attempts(item_results):
         for score in item.scores:
             if score.name not in total_counts:
                 order.append(score.name)
@@ -259,11 +273,21 @@ class EvalRunResult:
         return [it for it in self.item_results if case_status(it) == status]
 
     def errors(self) -> list[EvalItemResult]:
-        return [it for it in self.item_results if it.error is not None or it.scorer_errors]
+        return self._by_status("errored")
 
     @property
     def case_count(self) -> int:
         return len(self.item_results)
+
+    @property
+    def trials(self) -> int:
+        """How many times each case ran."""
+        return max((len(it.trials or [it]) for it in self.item_results), default=1)
+
+    def trial_tallies(self, item: EvalItemResult) -> list[TrialTally]:
+        """How many of one case's trials passed, were judged and errored, for each metric. Empty
+        for a run without trials."""
+        return tally_trials(self, item)
 
     @property
     def errored(self) -> int:
@@ -275,11 +299,11 @@ class EvalRunResult:
 
     @property
     def task_error_count(self) -> int:
-        return sum(1 for it in self.item_results if it.error is not None)
+        return sum(1 for it in _attempts(self.item_results) if it.error is not None)
 
     @property
     def scorer_error_count(self) -> int:
-        return sum(len(it.scorer_errors) for it in self.item_results)
+        return sum(len(it.scorer_errors) for it in _attempts(self.item_results))
 
     # --- serialization ---
     def to_dict(self) -> dict[str, Any]:
@@ -409,7 +433,14 @@ class EvalRunResult:
         ``PlatformTransport`` is built from this run's dataset ref + scorer names
         (requires credentials). Documented limitation: trace SPANS are not
         re-uploadable -- only ``trace_id`` links present from the original run are sent.
+        A run with trials > 1 is refused: the platform stores one result per case.
         """
+        if self.trials > 1:
+            raise ValueError(
+                f"this run has {self.trials} trials per case and can't be uploaded: TraceRoot "
+                "stores one result per case, so the trials would overwrite each other. Run it "
+                "again without trials= to upload it."
+            )
         if not self.local_run_id:
             raise ValueError(
                 "run.upload() needs a local_run_id as the idempotency key; load a run "
@@ -479,21 +510,25 @@ class EvalRunResult:
             lines.append(f"  {name}: mean={mean}{pass_seg} count={summ.count}")
         return "\n".join(lines)
 
+    def _verdict(self, item: EvalItemResult, score: Score) -> bool | None:
+        """Whether one of ``item``'s scores passes; None when it has no resolvable policy. Resolves
+        the owning scorer EXACTLY as ``PlatformTransport._score_policy`` does (see _pass_tally)."""
+        specs = self.scorer_specs or []
+        by_name = {s.get("name"): s for s in specs}
+        single = len(specs) == 1 and len(item.scores) == 1
+        return _score_verdict(score.value, specs[0] if single else by_name.get(score.name))
+
     def _pass_tally(self) -> tuple[dict[str, int], dict[str, int]]:
         """(passed, judged) counts per metric for ``summary()``. Resolves each score's owning scorer
         EXACTLY as ``PlatformTransport._score_policy`` does — a lone scorer emitting a lone metric
         owns it name-agnostically (single emission), otherwise the emitted name must match a declared
         scorer name — so the local pass-rate equals the platform's. Metrics with no resolvable policy
         contribute no pass-rate, only a count."""
-        specs = self.scorer_specs or []
-        by_name = {s.get("name"): s for s in specs}
         passed: dict[str, int] = {}
         judged: dict[str, int] = {}
         for item in self.item_results:
-            single = len(item.scores) == 1
             for score in item.scores:
-                owner = specs[0] if (len(specs) == 1 and single) else by_name.get(score.name)
-                verdict = _score_verdict(score.value, owner)
+                verdict = self._verdict(item, score)
                 if verdict is None:
                     continue
                 judged[score.name] = judged.get(score.name, 0) + 1
