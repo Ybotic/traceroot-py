@@ -11,11 +11,13 @@ import json
 import math
 import os
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
-from traceroot.eval.trials import TrialTally, tally_trials
 from traceroot.eval.types import Score
 from traceroot.utils import serialize_value
+
+if TYPE_CHECKING:
+    from traceroot.eval.trials import TrialTally
 
 # ``serialize_value`` stringifies non-finite score values to these JSON tokens on save. Restore
 # them on load so a scorer's non-finite result round-trips AS non-finite (no pass verdict, excluded
@@ -287,6 +289,8 @@ class EvalRunResult:
     def trial_tallies(self, item: EvalItemResult) -> list[TrialTally]:
         """How many of one case's trials passed, were judged and errored, for each metric. Empty
         for a run without trials."""
+        from traceroot.eval.trials import tally_trials
+
         return tally_trials(self, item)
 
     @property
@@ -496,6 +500,10 @@ class EvalRunResult:
         return str(self)
 
     def __str__(self) -> str:
+        if self.trials > 1:
+            from traceroot.eval.trials import summarize_trials
+
+            return summarize_trials(self)
         head = (
             f"EvalRunResult(name={self.name!r}, cases={self.case_count}, "
             f"errored={self.errored}, not_scored={self.not_scored}, "

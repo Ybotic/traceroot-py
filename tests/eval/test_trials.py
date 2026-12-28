@@ -24,6 +24,7 @@ from traceroot.eval import (
     evaluate,
     evaluate_async,
 )
+from traceroot.eval.progress import _display_width
 from traceroot.eval.runner import Emitter, run_suite
 
 
@@ -451,3 +452,124 @@ class TestRefusals:
         with pytest.raises(ValueError, match="trials=5 isn't supported by the traceroot CLI"):
             run_suite([str(module)], {"out_dir": str(out_dir)}, Emitter(lines.append))
         assert not out_dir.exists()
+
+
+def _cases(outcomes):
+    """A run of ``{case id: attempts}``, where True / False / "error" / a number is an attempt."""
+    return _run(
+        *(
+            _case(cid, [_attempt(error="E: x") if o == "error" else _attempt(o) for o in attempts])
+            for cid, attempts in outcomes.items()
+        )
+    )
+
+
+class TestSummary:
+    def test_the_whole_report(self):
+        run = _cases(
+            {
+                "always-right": (True, True, True),
+                "sometimes": (True, False, True),
+                "always-wrong": (False, False, False),
+                "rarely": (False, True, False),
+            }
+        )
+        assert run.summary() == (
+            "refund-agent: 4 cases, 3 trials each\n"
+            "2 stable, 2 unreliable\n"
+            "\n"
+            "Unreliable (results changed between trials)\n"
+            "  rarely     passed 1 of 3\n"
+            "  sometimes  passed 2 of 3\n"
+            "\n"
+            "Stable (same result every time)\n"
+            "  1 passed every time\n"
+            "  1 failed every time:\n"
+            "    always-wrong\n"
+            "\n"
+            "All 12 attempts\n"
+            "  correct  passed 6 of 12"
+        )
+
+    def test_errors_are_shown_apart_from_wrong_answers(self):
+        text = _cases({"crashy": (True, "error", False), "broken": ("error",) * 3}).summary()
+        assert "0 stable, 1 unreliable, 1 error every time" in text
+        assert "  crashy  passed 1 of 3, 1 error\n" in text
+        assert "    first error: E: x\n" in text
+        assert "Error every time (never got a result)\n  broken  E: x\n" in text
+        assert "correct  passed 1 of 6, 4 errors" in text
+
+    def test_no_verdict_is_said_and_explained(self):
+        text = _cases({"a": (0.25, 0.75)}).summary()
+        assert "0 stable, 0 unreliable, 1 not judged" in text
+        assert "threshold=" in text
+        assert "correct  2 not judged, mean score 0.5" in text
+        assert "passed" not in text
+
+    def test_a_scorer_is_named_when_there_are_several(self):
+        attempts = [_attempt(), _attempt()]
+        attempts[0].scores = [Score("correct", True), Score("polite", True)]
+        attempts[1].scores = [Score("correct", True), Score("polite", False)]
+        run = _run(_case("a", attempts), scorer_specs=[{"name": "correct"}, {"name": "polite"}])
+        assert "0 stable, 1 unreliable" in run.summary()
+        assert "  a  polite  passed 1 of 2\n" in run.summary()
+
+    def test_a_case_takes_one_line_naming_its_least_reliable_scorer(self):
+        attempts = [_attempt() for _ in range(3)]
+        for attempt, a, b, c in zip(
+            attempts, (True, True, False), (True, False, False), (0.1, 0.2, 0.3)
+        ):
+            attempt.scores = [Score("correct", a), Score("polite", b), Score("length", c)]
+        crash = _attempt(error="E: x")
+        run = _run(_case("a", [*attempts, crash]), scorer_specs=[{"name": "correct"}])
+        assert "  a  polite  passed 1 of 4, 1 error (+2 more scorers)\n" in run.summary()
+
+    def test_a_case_that_always_fails_two_scorers_is_listed_once(self):
+        attempts = [_attempt(), _attempt()]
+        for attempt in attempts:
+            attempt.scores = [Score("correct", False), Score("polite", False)]
+        text = _run(_case("a", attempts)).summary()
+        assert "  1 failed every time:\n    a  correct, polite\n" in text
+
+    def test_long_lists_are_cut_and_say_how_many_more(self):
+        text = _cases({f"case-{i:02}": (True, False) for i in range(14)}).summary()
+        assert "case-09" in text and "case-10" not in text
+        assert "  ... and 4 more\n" in text
+
+    def test_no_line_is_wider_than_80_columns(self):
+        name = "a-very-long-case-name-" * 6
+        attempts = [_attempt(), _attempt(), _attempt(scorer_errors={"polite": "E: " + "x" * 200})]
+        attempts[0].scores = [Score("correct", True), Score("polite" * 20, 0.123456789)]
+        attempts[1].scores = [Score("correct", False), Score("polite" * 20, 1)]
+        broken = [_attempt(error="ValueError: " + "long\nmessage " * 30) for _ in range(3)]
+        specs = [{"name": "correct"}, {"name": "polite" * 20}]
+        run = _run(
+            _case(name, attempts),
+            _case("宽" * 60, broken),
+            _case("wrong" * 40, [_attempt(False), _attempt(False), _attempt(False)]),
+            scorer_specs=specs,
+        )
+        run.name = "run" * 50
+        lines = run.summary().splitlines()
+        assert max(_display_width(line) for line in lines) <= 80
+        assert any("…" in line for line in lines)
+
+    def test_the_summary_has_no_colour_codes_even_from_a_case_name(self):
+        run = _cases({"\x1b[31mred": (True, False)})
+        run.name = "\x1b[31mrun\n"
+        assert "\x1b" not in run.summary()
+        assert run.summary().startswith("[31mrun: 1 case, 2 trials each\n")
+
+    def test_one_case_is_not_plural(self):
+        assert _cases({"a": (True, True)}).summary().startswith("refund-agent: 1 case, 2 trials")
+
+    def test_a_run_without_trials_keeps_its_summary(self):
+        assert _run(_attempt(True)).summary() == (
+            "EvalRunResult(name='refund-agent', cases=1, errored=0, not_scored=1, task_errors=0, "
+            "upload=uploaded)\n  correct: mean=1 pass=1/1 count=1"
+        )
+
+    def test_a_loaded_run_prints_the_same_report(self, tmp_path):
+        run = _evaluate(_scripted(True, False, True, True), cases=2, trials=2)
+        run.save(str(tmp_path / "run.json"))
+        assert EvalRunResult.load(str(tmp_path / "run.json")).summary() == run.summary()
